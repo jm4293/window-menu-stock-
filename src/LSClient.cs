@@ -78,11 +78,12 @@ sealed class LSClient
         return doc.RootElement.Clone();
     }
 
-    /// <summary>주식 현재가 — t1102</summary>
-    public async Task<Quote> FetchStockAsync(string code)
+    /// <summary>주식 현재가 — t1102. exchgubun: ""=KRX, "N"=NXT, "U"=통합(KRX+NXT)</summary>
+    public async Task<Quote> FetchStockAsync(string code, string exchgubun = "")
     {
-        var obj = await QueryAsync("/stock/market-data", "t1102", "t1102InBlock",
-            new() { ["shcode"] = code }).ConfigureAwait(false);
+        var parms = new Dictionary<string, object> { ["shcode"] = code };
+        if (exchgubun.Length > 0) parms["exchgubun"] = exchgubun;
+        var obj = await QueryAsync("/stock/market-data", "t1102", "t1102InBlock", parms).ConfigureAwait(false);
         var outBlock = Json.Get(obj, "t1102OutBlock");
         if (!outBlock.HasValue) throw new ApiException("응답 파싱 실패(t1102OutBlock)");
         var o = outBlock.Value;

@@ -50,18 +50,25 @@ sealed class LSWebSocket
                 _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(30);
                 await _ws.ConnectAsync(Url, ct).ConfigureAwait(false);
 
+                OnRaw?.Invoke($"[OPEN] 웹소켓 연결됨 — 구독 {_subs.Count}건 전송");
                 foreach (var s in _subs)
+                {
                     await SendAsync("3", s.cd, s.key, ct).ConfigureAwait(false);
+                    OnRaw?.Invoke($"[SUB→] {s.cd} / {s.key}");
+                }
 
                 await ReceiveLoopAsync(ct).ConfigureAwait(false);
             }
-            catch
+            catch (OperationCanceledException) { break; }
+            catch (Exception e)
             {
-                // 아래에서 재연결 대기
+                if (!_closed) OnRaw?.Invoke($"[FAIL] 연결/수신 오류: {e.Message} → 3초 후 재연결");
             }
 
             if (_closed || ct.IsCancellationRequested) break;
             try { await Task.Delay(3000, ct).ConfigureAwait(false); } catch { break; }
+            if (_closed || ct.IsCancellationRequested) break;
+            OnRaw?.Invoke("[RECONNECT] 재연결 시도");
         }
     }
 
@@ -77,7 +84,10 @@ sealed class LSWebSocket
             {
                 result = await _ws.ReceiveAsync(new ArraySegment<byte>(buf), ct).ConfigureAwait(false);
                 if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    OnRaw?.Invoke($"[CLOSE] 서버가 연결 종료 code={_ws.CloseStatus} {_ws.CloseStatusDescription}");
                     return; // 루프 종료 → 재연결
+                }
                 sb.Append(Encoding.UTF8.GetString(buf, 0, result.Count));
             } while (!result.EndOfMessage);
 
@@ -87,13 +97,18 @@ sealed class LSWebSocket
 
     async Task SendAsync(string trType, string trCd, string trKey, CancellationToken ct)
     {
-        var msg = new Dictionary<string, object>
+        try
         {
-            ["header"] = new Dictionary<string, object> { ["token"] = _token, ["tr_type"] = trType },
-            ["body"] = new Dictionary<string, object> { ["tr_cd"] = trCd, ["tr_key"] = trKey },
-        };
-        var data = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(msg));
-        await _ws!.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+            var msg = new Dictionary<string, object>
+            {
+                ["header"] = new Dictionary<string, object> { ["token"] = _token, ["tr_type"] = trType },
+                ["body"] = new Dictionary<string, object> { ["tr_cd"] = trCd, ["tr_key"] = trKey },
+            };
+            var data = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(msg));
+            await _ws!.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception e) { OnRaw?.Invoke($"[SEND-FAIL] {trCd}: {e.Message}"); }
     }
 
     void Handle(string text)

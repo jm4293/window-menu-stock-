@@ -28,6 +28,8 @@ sealed class TrayApp : ApplicationContext
 
     readonly HashSet<string> _liveTick = new();
     readonly List<string> _wsLog = new();
+    System.Windows.Forms.Timer? _sessionTimer;   // 정규장↔NXT 세션 변화 감시
+    MarketSession _currentSession = MarketSession.Closed;
 
     // 값 변동 시 잠깐 색을 깜빡이기 위한 상태
     readonly Dictionary<string, double> _prevPrices = new();
@@ -79,6 +81,7 @@ sealed class TrayApp : ApplicationContext
     void Reload()
     {
         _refreshTimer.Stop();
+        _sessionTimer?.Stop(); _sessionTimer?.Dispose(); _sessionTimer = null;
         _ws?.Close(); _ws = null;
         _liveTick.Clear();
         _config = Config.Load();
@@ -89,7 +92,14 @@ sealed class TrayApp : ApplicationContext
             _refreshTimer.Interval = Math.Max(2, cfg.RefreshSeconds) * 1000;
             _refreshTimer.Start();
             Refresh();
-            if (cfg.UseWebSocket) StartWebSocket();
+            if (cfg.UseWebSocket)
+            {
+                StartWebSocket();
+                // 30초마다 세션(정규장↔NXT↔장마감) 변화를 감지해 자동 재구독
+                _sessionTimer = new System.Windows.Forms.Timer { Interval = 30_000 };
+                _sessionTimer.Tick += (_, _) => CheckSessionChange();
+                _sessionTimer.Start();
+            }
         }
         else
         {
@@ -126,8 +136,10 @@ sealed class TrayApp : ApplicationContext
         foreach (var code in cfg.Indices)
             try { result.Add(await client.FetchIndexAsync(code)); }
             catch (Exception e) { firstError ??= e.Message; }
+        // 세션별 거래소 구분: 정규장=KRX, 그 외=통합(NXT 반영)
+        var exch = Market.Current() == MarketSession.Krx ? cfg.StockExchKRX : cfg.StockExchNXT;
         foreach (var code in cfg.Stocks)
-            try { result.Add(await client.FetchStockAsync(code)); }
+            try { result.Add(await client.FetchStockAsync(code, exch)); }
             catch (Exception e) { firstError ??= e.Message; }
 
         // (await 이후 UI 스레드로 복귀됨)
@@ -167,6 +179,12 @@ sealed class TrayApp : ApplicationContext
     async void StartWebSocket()
     {
         if (_client is not { } client || _config is not { } cfg || !cfg.UseWebSocket) return;
+        _currentSession = Market.Current();
+        if (_currentSession == MarketSession.Closed)
+        {
+            _wsLog.Add($"장마감 시간 — 실시간 미연결 ({Market.SeoulTimeString()} KST)");
+            return;
+        }
         try
         {
             var tok = await client.AccessTokenAsync();
@@ -175,18 +193,45 @@ sealed class TrayApp : ApplicationContext
         catch (Exception e) { _wsLog.Add("토큰 오류: " + e.Message); }
     }
 
+    // 세션(정규장↔NXT↔장마감)이 바뀌면 웹소켓을 새 세션 코드로 재구독
+    void CheckSessionChange()
+    {
+        if (_config is not { } cfg || !cfg.UseWebSocket || !cfg.AutoSwitchSession) return;
+        var s = Market.Current();
+        if (s == _currentSession) return;
+        _currentSession = s;
+        _wsLog.Add($"⟳ 세션 전환 → {Market.Label(s)} ({Market.SeoulTimeString()} KST)");
+        _ws?.Close(); _ws = null;
+        if (s == MarketSession.Closed)   // 장마감: 실시간 종료, 마지막 가격은 유지
+        {
+            UpdateTrayDisplay(); BuildMenu(); return;
+        }
+        StartWebSocket();
+        UpdateTrayDisplay(); BuildMenu();
+    }
+
+    // 현재 세션에 맞는 실시간 체결 코드
+    List<string> RealtimeCodesForCurrentSession(Config cfg)
+    {
+        if (cfg.AutoSwitchSession && _currentSession == MarketSession.Nxt) return cfg.RealtimeCodesNXT;
+        return cfg.RealtimeCodesKRX;   // 정규장 또는 자동전환 OFF
+    }
+
     void ConnectWS(string token, Config cfg)
     {
+        var codes = RealtimeCodesForCurrentSession(cfg);
+        _wsLog.Add($"연결: {Market.Label(_currentSession)} 세션 · 구독 [{string.Join(", ", codes)}] ({Market.SeoulTimeString()} KST)");
+
         var subs = new List<(string, string)>();
         foreach (var code in cfg.Stocks)
-            foreach (var tr in cfg.RealtimeCodes)
+            foreach (var tr in codes)                 // 정규장=KRX(S3_/K3_), 그 외=NXT(NS3)
                 subs.Add((tr, code));
 
         var sock = new LSWebSocket(token, subs);
         sock.OnRaw = text => Post(() =>
         {
-            _wsLog.Add(text);
-            if (_wsLog.Count > 30) _wsLog.RemoveRange(0, _wsLog.Count - 30);
+            _wsLog.Add($"[{Market.SeoulTimeStringSec()}] {text}");
+            if (_wsLog.Count > 60) _wsLog.RemoveRange(0, _wsLog.Count - 60);
         });
         sock.OnMessage = (_, trKey, body) =>
         {
@@ -319,6 +364,14 @@ sealed class TrayApp : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         if (_lastUpdate is { } t)
             menu.Items.Add(Disabled("마지막 갱신: " + t.ToString("HH:mm:ss")));
+
+        // 현재 세션·거래소 표시
+        {
+            var s = Market.Current();
+            var exch = s == MarketSession.Krx ? (_config?.StockExchKRX ?? "") : (_config?.StockExchNXT ?? "U");
+            var exchLabel = exch.Length == 0 ? "KRX" : (exch == "U" ? "통합" : (exch == "N" ? "NXT" : exch));
+            menu.Items.Add(Disabled($"시세: {Market.Label(s)} · {exchLabel} ({Market.SeoulTimeString()} KST)"));
+        }
 
         Add(menu, "지금 새로고침", (_, _) => Refresh());
         Add(menu, "종목 추가…", (_, _) => AddStock());
@@ -485,10 +538,15 @@ sealed class TrayApp : ApplicationContext
 
     void DiagnoseRealtime()
     {
-        var text = _wsLog.Count == 0
-            ? "(아직 실시간 메시지가 없습니다 — 정규장 시간에 잠시 후 다시 시도)"
-            : string.Join("\n\n", _wsLog.TakeLast(15));
-        Dialogs.TextViewer("실시간(웹소켓) 원본 메시지  (Ctrl+A → Ctrl+C)", text);
+        var s = Market.Current();
+        var codes = _config is { } c ? string.Join(", ", RealtimeCodesForCurrentSession(c)) : "";
+        var header = $"현재 세션: {Market.Label(s)}  ({Market.SeoulTimeString()} KST)\n구독 코드: [{codes}]\n";
+        if (s == MarketSession.Closed) header += "장마감 시간 — 실시간 미연결 상태입니다.\n";
+        header += "\n";
+        var body = _wsLog.Count == 0
+            ? "(아직 실시간 메시지가 없습니다 — 운영시간에 잠시 후 다시 시도)"
+            : string.Join("\n", _wsLog.TakeLast(40));
+        Dialogs.TextViewer("실시간(웹소켓) 진단  (Ctrl+A → Ctrl+C)", header + body);
     }
 
     void EditKeys()
@@ -542,6 +600,8 @@ sealed class TrayApp : ApplicationContext
 
     void Quit()
     {
+        _refreshTimer.Stop();
+        _sessionTimer?.Stop();
         _ws?.Close();
         _tray.Visible = false;
         _tray.Dispose();

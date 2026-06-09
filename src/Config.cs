@@ -20,7 +20,16 @@ sealed class Config
     public bool Debug = false;
     public bool UseWebSocket = true; // 실시간 웹소켓 사용
     // 실시간 체결 코드: US3=통합(KRX+NXT), S3_=KOSPI, K3_=KOSDAQ, NS3=NXT
-    public List<string> RealtimeCodes = new() { "US3" };
+    // 시각에 따라 자동 전환:
+    //  - 정규장(평일 09:00~15:30): KRX 체결 코드 (S3_=코스피, K3_=코스닥) — 둘 다 구독, 해당 시장만 수신
+    //  - 정규장 외 NXT 운영시간(08:00~09:00, 15:30~20:00): NXT 체결 코드 (NS3)
+    // AutoSwitchSession=false 면 항상 RealtimeCodesKRX 사용(예: ["US3"] 통합 고정).
+    public bool AutoSwitchSession = true;                       // 시각 기준 KRX↔NXT 자동 전환
+    public List<string> RealtimeCodesKRX = new() { "S3_", "K3_" }; // 정규장 체결 코드(웹소켓)
+    public List<string> RealtimeCodesNXT = new();               // NXT 웹소켓 체결 코드(현재 미지원 — REST로 처리)
+    // REST 현재가(t1102) 거래소 구분(exchgubun): ""=KRX, "N"=NXT, "U"=통합(KRX+NXT)
+    public string StockExchKRX = "";   // 정규장 세션: KRX 시세
+    public string StockExchNXT = "U";  // 정규장 외 세션: 통합(NXT 거래 반영, 미거래 종목은 KRX 종가)
 
     public bool IsConfigured =>
         Appkey.Length > 0 && !Appkey.Contains("여기에") &&
@@ -63,8 +72,17 @@ sealed class Config
         cfg.Debug = GetBool(obj, "debug", false);
         cfg.UseWebSocket = GetBool(obj, "useWebSocket", true);
 
-        var rt = GetStringList(obj, "realtimeCodes");
-        if (rt.Count > 0) cfg.RealtimeCodes = rt;
+        cfg.AutoSwitchSession = GetBool(obj, "autoSwitchSession", true);
+        // 구버전 호환: 단일 realtimeCodes 가 있으면 양쪽 세션 기본값으로 적용
+        var legacy = GetStringList(obj, "realtimeCodes");
+        if (legacy.Count > 0) { cfg.RealtimeCodesKRX = legacy; cfg.RealtimeCodesNXT = new List<string>(legacy); }
+        var krx = GetStringList(obj, "realtimeCodesKRX");
+        if (krx.Count > 0) cfg.RealtimeCodesKRX = krx;
+        // NXT는 빈 배열도 유효(미지원 의도) → 키가 있으면 그대로 반영
+        if (Json.Get(obj, "realtimeCodesNXT") is { ValueKind: JsonValueKind.Array })
+            cfg.RealtimeCodesNXT = GetStringList(obj, "realtimeCodesNXT");
+        var ek = Json.GetString(obj, "stockExchKRX"); if (ek != null) cfg.StockExchKRX = ek;
+        var en = Json.GetString(obj, "stockExchNXT"); if (en != null) cfg.StockExchNXT = en;
 
         // indices / 구버전 indexCode 호환
         var idx = GetStringList(obj, "indices");
@@ -101,7 +119,11 @@ sealed class Config
             ["stocks"] = Stocks,
             ["debug"] = Debug,
             ["useWebSocket"] = UseWebSocket,
-            ["realtimeCodes"] = RealtimeCodes,
+            ["autoSwitchSession"] = AutoSwitchSession,
+            ["realtimeCodesKRX"] = RealtimeCodesKRX,
+            ["realtimeCodesNXT"] = RealtimeCodesNXT,
+            ["stockExchKRX"] = StockExchKRX,
+            ["stockExchNXT"] = StockExchNXT,
         };
         File.WriteAllText(ConfigFile, JsonSerializer.Serialize(map, opts), new UTF8Encoding(false));
     }
